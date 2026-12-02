@@ -19,13 +19,15 @@
     .scrollbar-thin::-webkit-scrollbar { width: 8px; height: 8px; }
     .scrollbar-thin::-webkit-scrollbar-thumb { background: #2e2e33; border-radius: 8px; }
   </style>
-  <script>window.FIELDS = {{ fields | tojson }}; window.SCAN_INTERVAL = {{ scan_interval | tojson }};</script>
+  <script>window.FIELDS = {{ fields | tojson }}; window.CONNECTION_FIELDS = {{ connection_fields | tojson }}; window.SCAN_INTERVAL = {{ scan_interval | tojson }};</script>
   {% raw %}
   <script>
   const SIGNS = ['Aries','Taurus','Gemini','Cancer','Leo','Virgo','Libra','Scorpio','Sagittarius','Capricorn','Aquarius','Pisces'];
-  const TIMES = ['Morning','Afternoon','Evening','Late night'];
+  const TIMES = ['Morning','Afternoon','Evening','Night'];
+  const NUMERIC = ['age', 'shared_artist_count', 'shared_track_plays'];
   const emptyInfo = () => Object.fromEntries(window.FIELDS.map(f => [f.key, '']));
-  const emptyProfile = () => ({ id: null, name: '', alert_email: '', alert_threshold: 75, gallery_threshold: 40, is_active: true, my_info: emptyInfo(), twin_info: emptyInfo() });
+  const emptyConnection = () => Object.fromEntries(window.CONNECTION_FIELDS.map(f => [f.key, '']));
+  const emptyProfile = () => ({ id: null, name: '', alert_email: '', alert_threshold: 75, gallery_threshold: 40, is_active: true, my_info: emptyInfo(), twin_info: emptyInfo(), connection_info: emptyConnection() });
 
   async function api(path, opts = {}) {
     const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts,
@@ -43,7 +45,7 @@
   function app() {
     return {
       tab: 'matches',
-      fields: window.FIELDS, signs: SIGNS, times: TIMES,
+      fields: window.FIELDS, connectionFields: window.CONNECTION_FIELDS, signs: SIGNS, times: TIMES,
       // --- matches ---
       matches: [], counts: {}, loadingMatches: false,
       filters: { profile_id: '', status: 'pending', platform: 'all', direction: 'all', min_confidence: 0, sort: 'confidence' },
@@ -153,8 +155,9 @@
       visibleUnderFilter(m) { return this.filters.status === 'all' || m.status === this.filters.status; },
 
       confClass(c) { return c >= 75 ? 'bg-spot text-black' : c >= 55 ? 'bg-amber-400 text-black' : 'bg-zinc-600 text-white'; },
-      dirLabel(d) { return { mutual: '⇄ Mutual', matches_my_twin: '→ Describes my twin', matches_me: '← Describes me' }[d] || d; },
-      dirClass(d) { return { mutual: 'bg-fuchsia-500/20 text-fuchsia-300 ring-fuchsia-500/40', matches_my_twin: 'bg-sky-500/15 text-sky-300 ring-sky-500/40', matches_me: 'bg-violet-500/15 text-violet-300 ring-violet-500/40' }[d] || ''; },
+      dirLabel(d) { return { mutual: '⇄ Mutual', matches_my_twin: '→ Describes my twin', matches_me: '← Describes me', same_connection: '∞ Same connection card' }[d] || d; },
+      dirClass(d) { return { mutual: 'bg-fuchsia-500/20 text-fuchsia-300 ring-fuchsia-500/40', matches_my_twin: 'bg-sky-500/15 text-sky-300 ring-sky-500/40', matches_me: 'bg-violet-500/15 text-violet-300 ring-violet-500/40', same_connection: 'bg-lime-500/15 text-lime-300 ring-lime-500/40' }[d] || ''; },
+      sideLabel(s) { return { me: 'Your info', twin: 'Your twin card', connection: 'Your connection card' }[s] || s; },
       platClass(p) { return { reddit: 'bg-orange-500/15 text-orange-300 ring-orange-500/40', bluesky: 'bg-blue-500/15 text-blue-300 ring-blue-500/40', web: 'bg-zinc-500/20 text-zinc-300 ring-zinc-500/40' }[p] || ''; },
       platIcon(p) { return { reddit: '👽 Reddit', bluesky: '🦋 Bluesky', web: '🌐 Web' }[p] || p; },
       statusClass(s) { return { pending: 'text-zinc-400', starred: 'text-yellow-300', contacted: 'text-emerald-300', dismissed: 'text-red-300' }[s]; },
@@ -176,7 +179,8 @@
       },
       newProfile() { this.form = emptyProfile(); this.editing = true; },
       editProfile(p) {
-        this.form = JSON.parse(JSON.stringify({ ...p, my_info: { ...emptyInfo(), ...p.my_info }, twin_info: { ...emptyInfo(), ...p.twin_info } }));
+        this.form = JSON.parse(JSON.stringify({ ...p, my_info: { ...emptyInfo(), ...p.my_info }, twin_info: { ...emptyInfo(), ...p.twin_info },
+          connection_info: { ...emptyConnection(), ...(p.connection_info || {}) } }));
         this.editing = true;
       },
       cancelEdit() { this.form = emptyProfile(); this.editing = false; },
@@ -184,20 +188,22 @@
         const out = {};
         for (const [k, v] of Object.entries(info)) {
           if (v === '' || v === null || v === undefined) continue;
-          out[k] = k === 'age' ? Number(v) : String(v).trim();
+          out[k] = NUMERIC.includes(k) ? Number(v) : String(v).trim();
         }
         return out;
       },
-      /* v2 hook: a screenshot auto-fill button only needs to call applyAutofill('my_info'|'twin_info', extracted) */
+      /* v2 hook: a screenshot auto-fill button only needs to call applyAutofill('my_info'|'twin_info'|'connection_info', extracted) */
       applyAutofill(side, info) {
-        for (const f of this.fields) if (info[f.key] != null && info[f.key] !== '') this.form[side][f.key] = info[f.key];
+        const fs = side === 'connection_info' ? this.connectionFields : this.fields;
+        for (const f of fs) if (info[f.key] != null && info[f.key] !== '') this.form[side][f.key] = info[f.key];
       },
       async saveProfile() {
         if (!this.form.name.trim()) { this.toast('Profile name is required', 'err'); return; }
         this.saving = true;
         const body = { name: this.form.name, alert_email: this.form.alert_email || '', alert_threshold: Number(this.form.alert_threshold),
           gallery_threshold: Number(this.form.gallery_threshold), is_active: !!this.form.is_active,
-          my_info: this.cleanInfo(this.form.my_info), twin_info: this.cleanInfo(this.form.twin_info) };
+          my_info: this.cleanInfo(this.form.my_info), twin_info: this.cleanInfo(this.form.twin_info),
+          connection_info: this.cleanInfo(this.form.connection_info) };
         try {
           if (this.form.id) await api(`/api/profiles/${this.form.id}`, { method: 'PUT', body });
           else await api('/api/profiles', { method: 'POST', body });
@@ -213,8 +219,8 @@
         try { await api(`/api/profiles/${p.id}`, { method: 'DELETE' }); this.toast('Profile deleted', 'ok'); await this.loadProfiles(); this.loadMatches(); if (this.form.id === p.id) this.cancelEdit(); }
         catch (e) { this.toast(e.message, 'err'); }
       },
-      infoSummary(info) {
-        const parts = this.fields.filter(f => f.key !== 'extra_notes' && info && info[f.key]).map(f => info[f.key]);
+      infoSummary(info, fs) {
+        const parts = (fs || this.fields).filter(f => f.key !== 'extra_notes' && info && info[f.key]).map(f => info[f.key]);
         return parts.length ? parts.join(' · ') : 'nothing filled in yet';
       },
 
@@ -323,6 +329,7 @@
             <select x-model="filters.direction" class="mt-1 w-full bg-ink-700 border border-ink-500 rounded-lg px-2 py-1.5">
               <option value="all">All</option><option value="mutual">Mutual</option>
               <option value="matches_my_twin">Describes My Twin</option><option value="matches_me">Describes Me</option>
+              <option value="same_connection">Same Connection Card</option>
             </select>
           </label>
           <label class="block">
@@ -399,18 +406,19 @@
               <div class="flex flex-wrap gap-1.5 mt-1">
                 <template x-for="p in (m.breakdown.matched || [])" :key="'g' + p.side + p.field">
                   <span class="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40"
-                        :title="`${p.side === 'me' ? 'Your info' : 'Your twin'}: ${p.expected} · post: ${p.found} (${Math.round(p.score*100)}%)`"
+                        :title="`${sideLabel(p.side)}: ${p.expected} · post: ${p.found} (${Math.round(p.score*100)}%)`"
                         x-text="'✓ ' + p.label + ': ' + p.found"></span>
                 </template>
                 <template x-for="p in (m.breakdown.mismatched || [])" :key="'r' + p.side + p.field">
                   <span class="text-[11px] px-2 py-0.5 rounded-full bg-red-500/15 text-red-300 ring-1 ring-red-500/40"
-                        :title="`${p.side === 'me' ? 'Your info' : 'Your twin'}: ${p.expected} · post: ${p.found}${p.contradiction ? ' (contradiction)' : ''}`"
+                        :title="`${sideLabel(p.side)}: ${p.expected} · post: ${p.found}${p.contradiction ? ' (contradiction)' : ''}`"
                         x-text="(p.contradiction ? '✗ ' : '≠ ') + p.label + ': ' + p.found"></span>
                 </template>
               </div>
               <div class="text-[11px] text-zinc-500" x-show="m.breakdown.direction_scores">
                 describes-my-twin <span x-text="(m.breakdown.direction_scores || {}).matches_my_twin + '%'"></span> ·
-                describes-me <span x-text="(m.breakdown.direction_scores || {}).matches_me + '%'"></span>
+                describes-me <span x-text="(m.breakdown.direction_scores || {}).matches_me + '%'"></span> ·
+                connection-card <span x-text="((m.breakdown.direction_scores || {}).same_connection ?? 0) + '%'"></span>
               </div>
             </div>
             <!-- actions -->
@@ -457,6 +465,7 @@
             </div>
             <p class="text-xs text-zinc-400 mt-2"><b class="text-zinc-300">Me:</b> <span x-text="infoSummary(p.my_info)"></span></p>
             <p class="text-xs text-zinc-400 mt-1"><b class="text-zinc-300">Twin:</b> <span x-text="infoSummary(p.twin_info)"></span></p>
+            <p class="text-xs text-zinc-400 mt-1"><b class="text-zinc-300">Connected:</b> <span x-text="infoSummary(p.connection_info, connectionFields)"></span></p>
             <p class="text-xs text-zinc-500 mt-2">Alert ≥ <span x-text="p.alert_threshold"></span>% → <span x-text="p.alert_email || 'no email'"></span> · Gallery ≥ <span x-text="p.gallery_threshold"></span>%</p>
           </div>
         </template>
@@ -467,8 +476,9 @@
           <div>
             <p class="text-4xl mb-2">👯</p>
             <p>Select a profile to edit, or create a new one.</p>
-            <p class="mt-2 text-xs text-zinc-500 max-w-md">“My Info” finds posts where someone describes <i>their</i> Audio Twin and it sounds like you.
-              “My Twin's Info” (from your Wrapped Audio Twin card) finds posts where someone shares stats that match your twin.</p>
+            <p class="mt-2 text-xs text-zinc-500 max-w-md">“My Info” finds posts where someone shares <i>their</i> Audio Twin card and it describes you.
+              “My Twin's Info” (copied from your “Your audio twin is close to…” card) finds posts where someone shares stats that match your twin.
+              “How you're connected” is the same card for both of you, so a post showing the same artists and numbers is a very strong match.</p>
           </div>
         </div>
 
@@ -496,7 +506,7 @@
 
           <!-- side-by-side info panels (modular: each panel is driven by FIELDS + applyAutofill hook) -->
           <div class="grid md:grid-cols-2 gap-4">
-            <template x-for="side in [['my_info','My Info','Your own stats (age, city, sign, when you joined…)'],['twin_info',&quot;My Twin's Info&quot;,'Clues from your Wrapped 2026 Audio Twin card']]" :key="side[0]">
+            <template x-for="side in [['my_info','My Info','Your own stats, as they would appear on YOUR twin’s card'],['twin_info',&quot;My Twin's Info&quot;,'Copy from your “Your audio twin is close to…” card']]" :key="side[0]">
               <fieldset class="bg-ink-700/60 border border-ink-500 rounded-xl p-4 space-y-3">
                 <div class="flex items-start gap-2">
                   <div>
@@ -528,13 +538,33 @@
                     </template>
                     <template x-if="!['age','star_sign','listening_time','extra_notes'].includes(f.key)">
                       <input type="text" x-model="form[side[0]][f.key]" class="mt-1 w-full bg-ink-800 border border-ink-500 rounded-lg px-3 py-1.5 text-sm"
-                             :placeholder="{city:'e.g. Austin', country:'e.g. United States', spotify_join_date:'e.g. March 2014 or 2014', top_genre:'e.g. indie pop', top_artists:'comma-separated', sample_top_track:'Song - Artist'}[f.key] || ''">
+                             :placeholder="{city:'e.g. Oxford', country:'e.g. England', spotify_join_date:'e.g. February 2017'}[f.key] || ''">
                     </template>
                   </label>
                 </template>
               </fieldset>
             </template>
           </div>
+
+          <!-- shared "How you're connected" card -->
+          <fieldset class="bg-ink-700/60 border border-ink-500 rounded-xl p-4">
+            <legend class="font-semibold">How you're connected</legend>
+            <p class="text-xs text-zinc-400 mb-3">From the “How you're connected” card. Your twin sees exactly the same card, so matching artists and numbers count as very strong evidence.</p>
+            <div class="grid md:grid-cols-2 gap-3">
+              <template x-for="f in connectionFields" :key="'c' + f.key">
+                <label class="block" :class="f.key === 'shared_artists' ? 'md:col-span-2' : ''">
+                  <span class="text-xs text-zinc-400" x-text="f.label"></span>
+                  <input :type="['shared_artist_count','shared_track_plays'].includes(f.key) ? 'number' : 'text'" min="0"
+                         x-model="form.connection_info[f.key]" class="mt-1 w-full bg-ink-800 border border-ink-500 rounded-lg px-3 py-1.5 text-sm"
+                         :placeholder="{shared_artists:'every artist named, e.g. Childish Gambino, Gigi Masin, Dean Blunt, Panda Bear',
+                                        shared_artist_count:'“32 of your top artists are the same” → 32',
+                                        shared_track:'e.g. 9 - Dean Blunt, Panda Bear',
+                                        shared_track_plays:'“more than 23 times” → 23',
+                                        story_song:'now-playing bar, e.g. Call Me - Gigi Masin'}[f.key] || ''">
+                </label>
+              </template>
+            </div>
+          </fieldset>
 
           <div class="flex gap-2 justify-end">
             <button type="button" @click="cancelEdit()" class="px-4 py-2 rounded-full bg-ink-600 hover:bg-ink-500 text-sm">Cancel</button>

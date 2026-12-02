@@ -189,11 +189,18 @@ def test_normalize_extraction_never_keeps_placeholders():
     out = normalize_extraction({
         "is_relevant": True,
         "raw_summary": "summary",
-        "self_info": {"age": "unknown", "city": "null", "star_sign": "Leo", "top_artists": ["A", "B"]},
+        "self_info": {"age": "unknown", "city": "null", "star_sign": "Leo", "not_a_field": "x"},
         "seeking_twin_info": None,
+        "connection_info": {"shared_artists": ["Dean Blunt", "Panda Bear"], "shared_artist_count": "32 artists",
+                            "shared_track_plays": "more than 23 times", "story_song": "N/A"},
     })
-    assert out["self_info"] == {"star_sign": "Leo", "top_artists": "A, B"}
+    assert out["self_info"] == {"star_sign": "Leo"}
     assert out["seeking_twin_info"] == {}
+    assert out["connection_info"] == {"shared_artists": "Dean Blunt, Panda Bear", "shared_artist_count": "32",
+                                      "shared_track_plays": "23"}
     assert out["is_relevant"] is True
     empty = normalize_extraction({"is_relevant": True, "raw_summary": "x", "self_info": {}, "seeking_twin_info": {}})
     assert empty["is_relevant"] is False
+    only_card2 = normalize_extraction({"is_relevant": True, "raw_summary": "x", "self_info": {},
+                                       "seeking_twin_info": {}, "connection_info": {"shared_artist_count": "32"}})
+    assert only_card2["is_relevant"] is True

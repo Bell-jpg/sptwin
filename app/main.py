@@ -17,7 +17,7 @@ from . import db, engine
 from .config import settings
 from .extractor import GeminiExtractor
 from .notifier import send_test_email
-from .scoring import FIELD_LABELS
+from .scoring import FIELD_LABELS, PERSON_WEIGHTS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
@@ -46,14 +46,26 @@ class Info(BaseModel):
     star_sign: Optional[str] = None
     listening_time: Optional[str] = None
     spotify_join_date: Optional[str] = None
-    top_genre: Optional[str] = None
-    top_artists: Optional[str] = None
-    sample_top_track: Optional[str] = None
     extra_notes: Optional[str] = None
 
     @field_validator("age", mode="before")
     @classmethod
     def blank_age(cls, v):
+        return None if v in ("", None) else v
+
+
+class Connection(BaseModel):
+    """The shared "How you're connected" card (identical for both twins)."""
+
+    shared_artists: Optional[str] = None
+    shared_artist_count: Optional[int] = Field(default=None, ge=0, le=10000)
+    shared_track: Optional[str] = None
+    shared_track_plays: Optional[int] = Field(default=None, ge=0, le=100000)
+    story_song: Optional[str] = None
+
+    @field_validator("shared_artist_count", "shared_track_plays", mode="before")
+    @classmethod
+    def blank_number(cls, v):
         return None if v in ("", None) else v
 
 
@@ -65,6 +77,7 @@ class ProfileIn(BaseModel):
     is_active: bool = True
     my_info: Info = Info()
     twin_info: Info = Info()
+    connection_info: Connection = Connection()
 
     @field_validator("alert_email")
     @classmethod
@@ -96,6 +109,7 @@ def _profile_payload(p: ProfileIn) -> dict:
     d = p.model_dump()
     d["my_info"] = p.my_info.model_dump(exclude_none=True)
     d["twin_info"] = p.twin_info.model_dump(exclude_none=True)
+    d["connection_info"] = p.connection_info.model_dump(exclude_none=True)
     return d
 
 
@@ -108,11 +122,14 @@ def _rescore_async(profile_id: int) -> None:
 # --------------------------------------------------------------------------- #
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
-    fields = [{"key": k, "label": v} for k, v in FIELD_LABELS.items()] + [{"key": "extra_notes", "label": "Extra notes"}]
+    fields = [{"key": k, "label": FIELD_LABELS[k]} for k in PERSON_WEIGHTS] + [
+        {"key": "extra_notes", "label": "Extra notes"}
+    ]
+    connection_fields = [{"key": k, "label": FIELD_LABELS[k]} for k in db.CONNECTION_FIELDS]
     return TEMPLATES.TemplateResponse(
         request,
         "index.html",
-        {"fields": fields, "scan_interval": settings.SCAN_INTERVAL_MINUTES},
+        {"fields": fields, "connection_fields": connection_fields, "scan_interval": settings.SCAN_INTERVAL_MINUTES},
     )
 
 

@@ -19,7 +19,7 @@ from typing import Any
 import requests
 
 from .config import settings
-from .db import INFO_FIELDS
+from .db import CONNECTION_FIELDS, PERSON_FIELDS
 from .models import Item
 
 log = logging.getLogger(__name__)
@@ -31,6 +31,7 @@ ALWAYS_PASS_COMMUNITIES = {"myaudiotwins", "myaudiotwin"}
 STRONG_KEYWORDS = (
     "audio twin", "audiotwin", "audio-twin", "audio twins", "my twin", "listening twin",
     "music twin", "spotify twin", "sound twin", "find my twin", "found my twin", "your twin",
+    "how you're connected", "how youre connected", "top artists are the same", "parallel lives",
 )
 WRAPPED_KEYWORDS = ("wrapped", "spotify")
 TWIN_HINTS = ("twin", "match", "same stats", "is this you", "looking for", "are you")
@@ -99,30 +100,45 @@ def download_images(urls: list[str], limit: int | None = None) -> list[tuple[byt
 # 3. Gemini call
 # --------------------------------------------------------------------------- #
 PROMPT = """You analyse social-media posts about Spotify Wrapped 2026's "Audio Twin" feature.
-Spotify pairs each listener with an anonymous stranger (their "Audio Twin") whose listening is most similar,
-and shows a card with clues about that twin (e.g. age, city/country, star sign, favourite listening time,
-when they joined Spotify, top genre, top artists, a sample track). People post these cards and their own
-stats online hoping to find each other.
+Spotify pairs each listener with an anonymous stranger (their "Audio Twin") whose listening is most similar.
+Wrapped shows two story cards about the twin, which people screenshot and post hoping to find each other:
 
-Classify the post and extract structured facts. Two DIFFERENT people may be described:
+CARD 1 (the twin card, green text on dark background) reads like:
+  "Your audio twin is close to  Oxford, England"
+  Age 23 | Star sign Aquarius | Usually listens Afternoon | Joined Spotify February 2017
+  -> every value on this card describes THE TWIN (not the poster). Location is approximate ("close to").
 
-- "self_info": facts about THE POSTER THEMSELVES (e.g. "I'm 24, Leo, from Austin", their own Wrapped
-  summary/top-artists screenshot, "I joined in 2014").
-- "seeking_twin_info": facts about THE POSTER'S AUDIO TWIN, i.e. the person they are looking for. An uploaded
-  Audio Twin card screenshot describes the TWIN, NOT the poster, so its clues go here. Text like
-  "my twin is a 27 y/o Virgo from Berlin" or "looking for a Scorpio in Toronto" also goes here.
+CARD 2 ("How you're connected", artist photos around a two-faces logo) reads like:
+  "You two hop from Childish Gambino to Gigi Masin without missing a beat. 32 of your top artists are the same.
+   And you each played 9 by Dean Blunt, Panda Bear more than 23 times. Parallel lives."
+  plus a "now playing" bar at the top of the story, e.g. "Call Me • Gigi Masin".
+  -> these facts are SHARED: both twins see the identical card.
+
+Extract three groups of facts:
+
+- "self_info": facts about THE POSTER THEMSELVES (e.g. "I'm 24, Leo, from Austin", "I joined in 2014",
+  "I mostly listen at night").
+- "seeking_twin_info": facts about THE POSTER'S AUDIO TWIN, i.e. the person they are looking for. Every value on
+  a CARD 1 screenshot goes here. Text like "my twin is a 27 y/o Virgo near Berlin" or "looking for a Scorpio in
+  Toronto who joined March 2016" also goes here.
+- "connection_info": facts from a CARD 2 screenshot or text describing it:
+    shared_artists       – every artist named on the card (the "hop from X to Y" artists and the artists of the
+                           played song), comma-separated, e.g. "Childish Gambino, Gigi Masin, Dean Blunt, Panda Bear"
+    shared_artist_count  – the number in "N of your top artists are the same", digits only, e.g. "32"
+    shared_track         – the song both played, as "Song - Artist(s)", e.g. "9 - Dean Blunt, Panda Bear"
+    shared_track_plays   – the number in "more than N times", digits only, e.g. "23"
+    story_song           – the song in the now-playing bar, as "Song - Artist", e.g. "Call Me - Gigi Masin"
 
 Rules:
 - NEVER guess, infer or invent. If a field is not explicitly stated or clearly visible, use null.
-- Normalise: age as a number string ("24") or a range ("24-26"); star_sign as one zodiac word;
-  listening_time as one of "morning", "afternoon", "evening", "late night" when possible;
-  spotify_join_date as "Month YYYY" or "YYYY"; top_artists as a comma-separated list;
-  sample_top_track as "Song - Artist".
+- Normalise: age as a number string ("23") or a range ("24-26"); city as just the city/town ("Oxford");
+  country as the country/region shown after the comma ("England"); star_sign as one zodiac word;
+  listening_time as one of "morning", "afternoon", "evening", "night"; spotify_join_date as "Month YYYY" or "YYYY".
 - extra_notes: other distinctive identifying clues (short), else null.
 - is_relevant = true only if the post is about Spotify Wrapped Audio Twins (finding/sharing a twin or
   twin stats). Memes, complaints, or generic Wrapped posts with no twin info are false.
 - raw_summary: ONE concise sentence describing what the post says, e.g.
-  "Poster (24, Leo, Austin) shares their Audio Twin card: 26-year-old Virgo in Denver who joined in 2015."
+  "Poster shares their Audio Twin card: 23-year-old Aquarius near Oxford, England, afternoon listener, joined Feb 2017."
 - Output JSON only, matching the schema.
 
 POST METADATA
@@ -142,11 +158,11 @@ POST TEXT
 def _response_schema():
     from google.genai import types
 
-    def info():
+    def obj(fields):
         return types.Schema(
             type=types.Type.OBJECT,
             nullable=True,
-            properties={f: types.Schema(type=types.Type.STRING, nullable=True) for f in INFO_FIELDS},
+            properties={f: types.Schema(type=types.Type.STRING, nullable=True) for f in fields},
         )
 
     return types.Schema(
@@ -154,10 +170,11 @@ def _response_schema():
         properties={
             "is_relevant": types.Schema(type=types.Type.BOOLEAN),
             "raw_summary": types.Schema(type=types.Type.STRING),
-            "self_info": info(),
-            "seeking_twin_info": info(),
+            "self_info": obj(PERSON_FIELDS),
+            "seeking_twin_info": obj(PERSON_FIELDS),
+            "connection_info": obj(CONNECTION_FIELDS),
         },
-        required=["is_relevant", "raw_summary", "self_info", "seeking_twin_info"],
+        required=["is_relevant", "raw_summary", "self_info", "seeking_twin_info", "connection_info"],
     )
 
 
@@ -299,11 +316,14 @@ def _clean_value(v: Any) -> str | None:
     return None if s.lower() in NULLISH else s
 
 
-def _clean_info(info: Any) -> dict:
+NUMERIC_FIELDS = {"shared_artist_count", "shared_track_plays"}
+
+
+def _clean_info(info: Any, fields: list[str] = PERSON_FIELDS) -> dict:
     if not isinstance(info, dict):
         return {}
     out = {}
-    for f in INFO_FIELDS:
+    for f in fields:
         v = _clean_value(info.get(f))
         if v is None:
             continue
@@ -311,6 +331,11 @@ def _clean_info(info: Any) -> dict:
             nums = [int(n) for n in re.findall(r"\d{1,3}", v)]
             if not nums or not all(10 <= n <= 110 for n in nums):
                 continue
+        if f in NUMERIC_FIELDS:
+            m = re.search(r"\d+", v)
+            if not m:
+                continue
+            v = m.group(0)
         out[f] = v
     return out
 
@@ -318,10 +343,12 @@ def _clean_info(info: Any) -> dict:
 def normalize_extraction(data: dict) -> dict:
     self_info = _clean_info(data.get("self_info"))
     seeking = _clean_info(data.get("seeking_twin_info"))
-    relevant = bool(data.get("is_relevant")) and bool(self_info or seeking)
+    connection = _clean_info(data.get("connection_info"), CONNECTION_FIELDS)
+    relevant = bool(data.get("is_relevant")) and bool(self_info or seeking or connection)
     return {
         "is_relevant": relevant,
         "raw_summary": (_clean_value(data.get("raw_summary")) or "")[:400],
         "self_info": self_info,
         "seeking_twin_info": seeking,
+        "connection_info": connection,
     }

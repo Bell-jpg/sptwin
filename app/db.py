@@ -13,18 +13,28 @@ from typing import Any, Iterator
 
 from .config import settings
 
-INFO_FIELDS = [
+# Facts about ONE person, as shown on the Wrapped 2026 Audio Twin card:
+#   "Your audio twin is close to <City, Region>" · Age · Star sign · Usually listens · Joined Spotify
+PERSON_FIELDS = [
     "age",
     "city",
     "country",
     "star_sign",
     "listening_time",
     "spotify_join_date",
-    "top_genre",
-    "top_artists",
-    "sample_top_track",
     "extra_notes",
 ]
+# Facts SHARED by both twins, from the "How you're connected" card. Both twins see the
+# same card: "You two hop from <A> to <B> ... 32 of your top artists are the same. And you
+# each played <song> by <artist> more than 23 times." (+ the song playing on the story).
+CONNECTION_FIELDS = [
+    "shared_artists",
+    "shared_artist_count",
+    "shared_track",
+    "shared_track_plays",
+    "story_song",
+]
+INFO_FIELDS = PERSON_FIELDS  # backwards-compatible alias
 
 MATCH_STATUSES = ("pending", "starred", "contacted", "dismissed")
 SOURCE_KINDS = ("subreddit", "bluesky", "web")
@@ -66,6 +76,7 @@ CREATE TABLE IF NOT EXISTS profiles (
     is_active         INTEGER NOT NULL DEFAULT 1,
     my_info           TEXT NOT NULL DEFAULT '{}',
     twin_info         TEXT NOT NULL DEFAULT '{}',
+    connection_info   TEXT NOT NULL DEFAULT '{}',
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL
 );
@@ -161,6 +172,10 @@ def init_db(seed: bool = True) -> None:
     settings.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
         conn.executescript(SCHEMA)
+        # v1.1 migration: shared "How you're connected" card facts
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(profiles)")}
+        if "connection_info" not in cols:
+            conn.execute("ALTER TABLE profiles ADD COLUMN connection_info TEXT NOT NULL DEFAULT '{}'")
         if seed:
             seeded = conn.execute("SELECT value FROM app_meta WHERE key='sources_seeded'").fetchone()
             if not seeded:
@@ -179,9 +194,9 @@ def init_db(seed: bool = True) -> None:
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
-def _clean_info(info: dict | None) -> dict:
+def _clean_info(info: dict | None, fields: list[str] = PERSON_FIELDS) -> dict:
     out: dict[str, Any] = {}
-    for f in INFO_FIELDS:
+    for f in fields:
         v = (info or {}).get(f)
         if v is None:
             continue
@@ -198,6 +213,7 @@ def _profile_row(row: sqlite3.Row) -> dict:
     d["is_active"] = bool(d["is_active"])
     d["my_info"] = json.loads(d.get("my_info") or "{}")
     d["twin_info"] = json.loads(d.get("twin_info") or "{}")
+    d["connection_info"] = json.loads(d.get("connection_info") or "{}")
     return d
 
 
@@ -231,8 +247,8 @@ def create_profile(data: dict) -> dict:
     with connect() as conn:
         cur = conn.execute(
             """INSERT INTO profiles(name, alert_email, alert_threshold, gallery_threshold, is_active,
-                                    my_info, twin_info, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
+                                    my_info, twin_info, connection_info, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
             (
                 data["name"].strip(),
                 (data.get("alert_email") or "").strip(),
@@ -241,6 +257,7 @@ def create_profile(data: dict) -> dict:
                 1 if data.get("is_active", True) else 0,
                 json.dumps(_clean_info(data.get("my_info"))),
                 json.dumps(_clean_info(data.get("twin_info"))),
+                json.dumps(_clean_info(data.get("connection_info"), CONNECTION_FIELDS)),
                 now,
                 now,
             ),
@@ -253,7 +270,7 @@ def update_profile(profile_id: int, data: dict) -> dict | None:
     with connect() as conn:
         cur = conn.execute(
             """UPDATE profiles SET name=?, alert_email=?, alert_threshold=?, gallery_threshold=?,
-                   is_active=?, my_info=?, twin_info=?, updated_at=? WHERE id=?""",
+                   is_active=?, my_info=?, twin_info=?, connection_info=?, updated_at=? WHERE id=?""",
             (
                 data["name"].strip(),
                 (data.get("alert_email") or "").strip(),
@@ -262,6 +279,7 @@ def update_profile(profile_id: int, data: dict) -> dict | None:
                 1 if data.get("is_active", True) else 0,
                 json.dumps(_clean_info(data.get("my_info"))),
                 json.dumps(_clean_info(data.get("twin_info"))),
+                json.dumps(_clean_info(data.get("connection_info"), CONNECTION_FIELDS)),
                 utcnow(),
                 profile_id,
             ),
