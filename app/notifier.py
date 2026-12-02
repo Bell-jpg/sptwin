@@ -9,9 +9,10 @@ from email.message import EmailMessage
 from .config import settings
 
 DIRECTION_TEXT = {
-    "mutual": "Mutual match: they describe you AND their stats fit your twin",
+    "mutual": "Multiple matches: two or more kinds of evidence point to the same person",
     "matches_my_twin": "Describes my twin: the poster's own stats fit your Audio Twin card",
-    "matches_me": "Describes me: the poster's twin card/clues fit you",
+    "matches_me": "Describes me: the poster's Audio Twin card fits you",
+    "same_connection": "Same 'How you're connected' card: shared artists / counts match yours",
 }
 
 

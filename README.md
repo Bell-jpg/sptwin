@@ -10,20 +10,28 @@ A local-first web app that keeps scanning **Reddit** (posts *and* megathread com
 
 ## How matching works
 
-You fill in two sets of facts per **profile**:
+Spotify Wrapped 2026 shows two Audio Twin story cards, and the app is built around exactly what they show:
 
-| Field set | Comes from | Used to catch… |
-|---|---|---|
-| **My Info** | your own stats | posts where someone describes *their* Audio Twin, and it sounds like **you** (`Describes me`) |
-| **My Twin's Info** | clues on *your* Wrapped Audio Twin card | posts where someone shares *their own* stats, and they fit **your twin** (`Describes my twin`) |
+| Card | What it shows |
+|---|---|
+| **Your audio twin** | "Your audio twin is close to **Oxford, England**" · **Age** 23 · **Star sign** Aquarius · **Usually listens** Afternoon · **Joined Spotify** February 2017 |
+| **How you're connected** | "You two hop from **Childish Gambino** to **Gigi Masin** … **32** of your top artists are the same. And you each played **9** by **Dean Blunt, Panda Bear** more than **23** times." plus the song in the now-playing bar |
 
-When both directions score at least 40%, the item becomes a **Mutual** match and the two scores are combined with a noisy-OR boost.
+Each **profile** has three sets of facts:
 
-Scoring is fuzzy. It allows age off by 1, the same join year, city aliases and typos (NYC = Brooklyn = New York), and overlapping artists or genres. City, age, star sign, join date and sample track carry the most weight. Fields missing from a post are simply skipped, but **coverage damping** stops a single matching field from scoring high (one perfect field ≈ 37%). **Explicit contradictions** cut the score by ×0.4 each: wrong star sign, age off by 2 or more, a different country, or a different join year.
+| Field set | Fill it from | Catches posts where… | Match type |
+|---|---|---|---|
+| **My Info** | your own stats (as they'd appear on *your twin's* card) | someone shares *their* twin card and it describes **you** | `Describes me` |
+| **My Twin's Info** | your "Your audio twin is close to…" card | someone shares *their own* stats and they fit **your twin** | `Describes my twin` |
+| **How you're connected** | your "How you're connected" card | someone shares a connection card with the same artists and numbers. Both twins see the **identical** card, so this is the strongest signal | `Same connection card` |
+
+When two or more of these score at least 40%, the item becomes a **Mutual** match and the scores are combined with a noisy-OR boost.
+
+Scoring is fuzzy. It allows age off by 1, the same join year, city aliases and typos (NYC = Brooklyn = New York; England = UK), and overlapping artist lists. On the twin card, city, age, star sign and join date carry the most weight. On the connection card, the "N top artists in common" count, the shared song and the artists carry the most weight. Because the card only says "close to", a different town counts as a mismatch but not as proof against a match. Fields missing from a post are skipped, but **coverage damping** stops a single matching field from scoring high (one perfect field ≈ 37%). **Explicit contradictions** cut the score by ×0.4 each: wrong star sign, age off by 2 or more, a different country, a different join year, or a different count on the connection card.
 
 ```
 scanners ─► dedup (seen_items) ─► keyword pre-filter ─► image download ─► Gemini 2.5 Flash (strict JSON)
-        ─► score vs every active profile (both directions) ─► matches table ─► Gmail alert (once)
+        ─► score vs every active profile (twin card both ways + connection card) ─► matches ─► Gmail alert (once)
 ```
 
 ---

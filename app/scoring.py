@@ -1,12 +1,15 @@
-"""Bidirectional Audio Twin scoring engine.
+"""Audio Twin scoring engine, built around the real Wrapped 2026 cards.
 
-Direction A  (matches_my_twin): poster.self_info          vs profile.twin_info
-Direction B  (matches_me):      poster.seeking_twin_info  vs profile.my_info
-Mutual       (mutual):          both directions >= MUTUAL_MIN -> noisy-OR boost
+Direction A  (matches_my_twin):  poster.self_info          vs profile.twin_info
+Direction B  (matches_me):       poster.seeking_twin_info  vs profile.my_info
+Connection   (same_connection):  poster.connection_info    vs profile.connection_info
+             ("How you're connected" card: both twins see the identical card)
+Mutual       (mutual):           two or more of the above >= MUTUAL_MIN -> noisy-OR boost
 
 Each field comparator returns a FieldResult with a similarity in [0, 1] and a
 `contradiction` flag for evidence that the two people *cannot* be the same
-(wrong star sign, age off by 2+, different country, different join year).
+(wrong star sign, age off by 2+, different country, different join year,
+different "N of your top artists are the same" count, different play count).
 """
 from __future__ import annotations
 
@@ -20,27 +23,36 @@ from typing import Any, Callable
 # tunables
 # --------------------------------------------------------------------------- #
 HIGH, MED = 3.0, 1.5
-FIELD_WEIGHTS: dict[str, float] = {
+# Card 1 ("Your audio twin is close to …"): facts about one person
+PERSON_WEIGHTS: dict[str, float] = {
     "city": HIGH,
     "age": HIGH,
     "star_sign": HIGH,
     "spotify_join_date": HIGH,
-    "sample_top_track": HIGH,
     "country": MED,
     "listening_time": MED,
-    "top_genre": MED,
-    "top_artists": MED,
 }
+# Card 2 ("How you're connected"): facts shared by both twins
+CONNECTION_WEIGHTS: dict[str, float] = {
+    "shared_artist_count": HIGH,
+    "shared_track": HIGH,
+    "shared_artists": HIGH,
+    "shared_track_plays": MED,
+    "story_song": MED,
+}
+FIELD_WEIGHTS = {**PERSON_WEIGHTS, **CONNECTION_WEIGHTS}
 FIELD_LABELS = {
     "age": "Age",
-    "city": "City",
-    "country": "Country",
+    "city": "Close to",
+    "country": "Country / region",
     "star_sign": "Star sign",
-    "listening_time": "Listening time",
+    "listening_time": "Usually listens",
     "spotify_join_date": "Joined Spotify",
-    "top_genre": "Top genre",
-    "top_artists": "Top artists",
-    "sample_top_track": "Top track",
+    "shared_artists": "Shared artists",
+    "shared_artist_count": "Top artists in common",
+    "shared_track": "Song you both played",
+    "shared_track_plays": "Played more than (times)",
+    "story_song": "Story song",
 }
 # Compared weight needed for full confidence (≈ 3 high + 1 medium field).
 # With these values a single perfect high-weight field scores ~37%, two ~64%,
@@ -49,10 +61,11 @@ FULL_COVERAGE_WEIGHT = 10.0
 COVERAGE_FLOOR = 0.1          # damping applied when coverage -> 0
 CONTRADICTION_FACTOR = 0.4    # multiplier per explicit contradiction
 MATCHED_THRESHOLD = 0.5       # field similarity that counts as a "matched" pill
-MUTUAL_MIN = 40               # both directions must reach this for a mutual match
+MUTUAL_MIN = 40               # 2+ directions must reach this for a mutual match
 
 DIRECTION_MY_TWIN = "matches_my_twin"
 DIRECTION_ME = "matches_me"
+DIRECTION_CONNECTION = "same_connection"
 DIRECTION_MUTUAL = "mutual"
 
 
@@ -272,18 +285,18 @@ def compare_star_sign(a: Any, b: Any) -> FieldResult | None:
 # --------------------------------------------------------------------------- #
 # listening time
 # --------------------------------------------------------------------------- #
-TIME_BUCKETS = ["morning", "afternoon", "evening", "late night"]
+# The Wrapped card shows one word under "Usually listens" (e.g. "Afternoon").
+TIME_BUCKETS = ["morning", "afternoon", "evening", "night"]
 
 
 def norm_listening_time(v: Any) -> str | None:
     s = norm(v)
     if not s:
         return None
-    if any(k in s for k in ("late night", "latenight", "midnight", "after dark", "night owl", "overnight",
-                            "early hours", "small hours", "3am", "2am", "1am", "nocturnal")):
-        return "late night"
-    if "night" in s:
-        return "late night" if "late" in s else "evening"
+    if "tonight" not in s and any(k in s for k in (
+            "night", "midnight", "after dark", "overnight", "early hours", "small hours",
+            "3am", "2am", "1am", "nocturnal")):
+        return "night"
     if any(k in s for k in ("evening", "dusk", "sunset", "after work")):
         return "evening"
     if any(k in s for k in ("afternoon", "midday", "lunch", "noon")):
@@ -387,23 +400,6 @@ def compare_track(a: Any, b: Any) -> FieldResult | None:
     return FieldResult(0.0)
 
 
-def compare_genre(a: Any, b: Any) -> FieldResult | None:
-    if is_blank(a) or is_blank(b):
-        return None
-    na, nb = norm(a).replace("hip hop", "hiphop"), norm(b).replace("hip hop", "hiphop")
-    na, nb = na.replace("rnb", "r b"), nb.replace("rnb", "r b")
-    if na == nb:
-        return FieldResult(1.0)
-    ta, tb = tokens(na), tokens(nb)
-    if not ta or not tb:
-        return FieldResult(0.0)
-    inter = ta & tb
-    if not inter:
-        fuzzy = max((ratio(x, y) for x in ta for y in tb), default=0)
-        return FieldResult(0.5 if fuzzy >= 0.85 else 0.0)
-    return FieldResult(0.6 + 0.4 * len(inter) / len(ta | tb))
-
-
 def split_artists(v: Any) -> list[str]:
     if isinstance(v, (list, tuple)):
         parts = [str(x) for x in v]
@@ -436,6 +432,19 @@ def compare_artists(a: Any, b: Any) -> FieldResult | None:
     return FieldResult(min(1.0, 0.5 + 0.5 * hits / min(len(la), len(lb))))
 
 
+def parse_count(v: Any) -> int | None:
+    m = re.search(r"\d+", str(v or ""))
+    return int(m.group(0)) if m else None
+
+
+def compare_count(a: Any, b: Any) -> FieldResult | None:
+    """Numbers printed on the shared "How you're connected" card must be identical for both twins."""
+    na, nb = parse_count(a), parse_count(b)
+    if na is None or nb is None:
+        return None
+    return FieldResult(1.0) if na == nb else FieldResult(0.0, contradiction=True)
+
+
 COMPARATORS: dict[str, Callable[[Any, Any], FieldResult | None]] = {
     "age": compare_age,
     "city": compare_city,
@@ -443,23 +452,26 @@ COMPARATORS: dict[str, Callable[[Any, Any], FieldResult | None]] = {
     "star_sign": compare_star_sign,
     "listening_time": compare_listening_time,
     "spotify_join_date": compare_join_date,
-    "top_genre": compare_genre,
-    "top_artists": compare_artists,
-    "sample_top_track": compare_track,
+    "shared_artists": compare_artists,
+    "shared_artist_count": compare_count,
+    "shared_track": compare_track,
+    "shared_track_plays": compare_count,
+    "story_song": compare_track,
 }
 
 
 # --------------------------------------------------------------------------- #
 # scoring
 # --------------------------------------------------------------------------- #
-def score_direction(found: dict | None, expected: dict | None, side: str = "") -> dict:
+def score_direction(found: dict | None, expected: dict | None, side: str = "",
+                    weights: dict[str, float] | None = None) -> dict:
     """Compare what a post says (`found`) against what we know (`expected`)."""
     found, expected = found or {}, expected or {}
     matched, mismatched = [], []
     weight_sum = weighted = 0.0
     contradictions = 0
 
-    for field, weight in FIELD_WEIGHTS.items():
+    for field, weight in (weights or PERSON_WEIGHTS).items():
         fv, ev = found.get(field), expected.get(field)
         if is_blank(fv) or is_blank(ev):
             continue
@@ -497,30 +509,37 @@ def score_direction(found: dict | None, expected: dict | None, side: str = "") -
 
 
 def score_item(extraction: dict, profile: dict) -> dict:
-    """Score one extracted post against one profile in both directions."""
-    a = score_direction(extraction.get("self_info"), profile.get("twin_info"), side="twin")
-    b = score_direction(extraction.get("seeking_twin_info"), profile.get("my_info"), side="me")
-    ca, cb = a["confidence"], b["confidence"]
+    """Score one extracted post against one profile: two person directions + the shared card."""
+    results = {
+        DIRECTION_MY_TWIN: score_direction(extraction.get("self_info"), profile.get("twin_info"), side="twin"),
+        DIRECTION_ME: score_direction(extraction.get("seeking_twin_info"), profile.get("my_info"), side="me"),
+        DIRECTION_CONNECTION: score_direction(
+            extraction.get("connection_info"), profile.get("connection_info"),
+            side="connection", weights=CONNECTION_WEIGHTS,
+        ),
+    }
+    scores = {d: r["confidence"] for d, r in results.items()}
+    strong = [d for d, c in scores.items() if c >= MUTUAL_MIN]
 
-    if ca >= MUTUAL_MIN and cb >= MUTUAL_MIN:
+    if len(strong) >= 2:
         direction = DIRECTION_MUTUAL
-        # noisy-OR: two independent pieces of evidence reinforce each other
-        confidence = int(round(100 - (100 - ca) * (100 - cb) / 100))
-        matched = a["matched"] + b["matched"]
-        mismatched = a["mismatched"] + b["mismatched"]
-    elif ca >= cb:
-        direction, confidence = DIRECTION_MY_TWIN, ca
-        matched, mismatched = a["matched"], a["mismatched"]
+        # noisy-OR: independent pieces of evidence reinforce each other
+        miss = 1.0
+        for d in strong:
+            miss *= (100 - scores[d]) / 100
+        confidence = int(round(100 * (1 - miss)))
+        used = strong
     else:
-        direction, confidence = DIRECTION_ME, cb
-        matched, mismatched = b["matched"], b["mismatched"]
+        direction = max(scores, key=lambda d: scores[d])   # ties -> dict order (my_twin first)
+        confidence = scores[direction]
+        used = [direction]
 
     return {
         "confidence": max(0, min(100, confidence)),
         "direction": direction,
         "breakdown": {
-            "matched": matched,
-            "mismatched": mismatched,
-            "direction_scores": {DIRECTION_MY_TWIN: ca, DIRECTION_ME: cb},
+            "matched": [p for d in used for p in results[d]["matched"]],
+            "mismatched": [p for d in used for p in results[d]["mismatched"]],
+            "direction_scores": scores,
         },
     }
