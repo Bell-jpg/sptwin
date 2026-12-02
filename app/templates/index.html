@@ -1,0 +1,647 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Audio Twin Finder · Spotify Wrapped 2026</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎧</text></svg>">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: { extend: { colors: { spot: { DEFAULT: '#1db954', dark: '#169c46' }, ink: { 900: '#0b0b0c', 800: '#121214', 700: '#18181b', 600: '#222226', 500: '#2e2e33' } } } }
+    }
+  </script>
+  <style>
+    [x-cloak] { display: none !important; }
+    body { font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif; }
+    input[type=range] { accent-color: #1db954; }
+    .scrollbar-thin::-webkit-scrollbar { width: 8px; height: 8px; }
+    .scrollbar-thin::-webkit-scrollbar-thumb { background: #2e2e33; border-radius: 8px; }
+  </style>
+  <script>window.FIELDS = {{ fields | tojson }}; window.SCAN_INTERVAL = {{ scan_interval | tojson }};</script>
+  {% raw %}
+  <script>
+  const SIGNS = ['Aries','Taurus','Gemini','Cancer','Leo','Virgo','Libra','Scorpio','Sagittarius','Capricorn','Aquarius','Pisces'];
+  const TIMES = ['Morning','Afternoon','Evening','Late night'];
+  const emptyInfo = () => Object.fromEntries(window.FIELDS.map(f => [f.key, '']));
+  const emptyProfile = () => ({ id: null, name: '', alert_email: '', alert_threshold: 75, gallery_threshold: 40, is_active: true, my_info: emptyInfo(), twin_info: emptyInfo() });
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined });
+    let data = null;
+    try { data = await res.json(); } catch (_) {}
+    if (!res.ok) {
+      let msg = data && data.detail;
+      if (Array.isArray(msg)) msg = msg.map(d => `${(d.loc || []).slice(1).join('.')}: ${d.msg}`).join('; ');
+      throw new Error(msg || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  function app() {
+    return {
+      tab: 'matches',
+      fields: window.FIELDS, signs: SIGNS, times: TIMES,
+      // --- matches ---
+      matches: [], counts: {}, loadingMatches: false,
+      filters: { profile_id: '', status: 'pending', platform: 'all', direction: 'all', min_confidence: 0, sort: 'confidence' },
+      undoStack: [], redoStack: [], busy: false, expanded: {}, highlight: null,
+      lightbox: null,
+      // --- profiles ---
+      profiles: [], form: emptyProfile(), editing: false, saving: false,
+      // --- status / sources ---
+      status: {}, sources: [], logs: [], liveLogs: true, newSource: { subreddit: '', bluesky: '', web: '' },
+      testEmail: '', sendingTest: false, wasRunning: false,
+      toasts: [],
+
+      async init() {
+        const params = new URLSearchParams(location.search);
+        if (params.get('match')) {
+          this.highlight = Number(params.get('match'));
+          this.filters.status = 'all';
+        }
+        const tab = location.hash.replace('#', '');
+        if (['matches', 'profiles', 'sources'].includes(tab)) this.tab = tab;
+        this.$watch('tab', t => { history.replaceState(null, '', '#' + t); if (t === 'sources') { this.loadSources(); this.loadLogs(); } if (t === 'matches') this.loadMatches(); });
+        this.$watch('filters', () => this.loadMatches(), { deep: true });
+        await Promise.all([this.loadProfiles(), this.loadStatus(), this.loadMatches()]);
+        if (this.tab === 'sources') { this.loadSources(); this.loadLogs(); }
+        if (!this.profiles.length) { this.tab = 'profiles'; this.toast('Create your first profile to start matching', 'info'); }
+        setInterval(() => this.poll(), 5000);
+        window.addEventListener('keydown', e => this.onKey(e));
+      },
+
+      async poll() {
+        await this.loadStatus();
+        if (this.tab === 'sources' && this.liveLogs) this.loadLogs();
+        const running = !!(this.status.scan && this.status.scan.running);
+        if (this.wasRunning && !running) { this.loadMatches(); this.toast('Scan finished', 'ok'); }
+        this.wasRunning = running;
+      },
+
+      onKey(e) {
+        if (e.key === 'Escape') this.lightbox = null;
+        if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
+        const mod = e.ctrlKey || e.metaKey;
+        if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); this.undo(); }
+        else if (mod && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) { e.preventDefault(); this.redo(); }
+      },
+
+      toast(msg, kind = 'ok') {
+        const id = Date.now() + Math.random();
+        this.toasts.push({ id, msg, kind });
+        setTimeout(() => this.toasts = this.toasts.filter(t => t.id !== id), 4000);
+      },
+
+      // ---------------- matches ----------------
+      async loadMatches() {
+        this.loadingMatches = true;
+        const q = new URLSearchParams();
+        Object.entries(this.filters).forEach(([k, v]) => { if (v !== '' && v !== null) q.set(k, v); });
+        try {
+          const data = await api('/api/matches?' + q);
+          this.matches = data.matches; this.counts = data.counts;
+          if (this.highlight) this.$nextTick(() => {
+            const el = document.getElementById('match-' + this.highlight);
+            if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          });
+        } catch (e) { this.toast('Failed to load matches: ' + e.message, 'err'); }
+        finally { this.loadingMatches = false; }
+      },
+
+      async applyStatus(id, status) {
+        const r = await api(`/api/matches/${id}`, { method: 'PATCH', body: { status } });
+        const i = this.matches.findIndex(m => m.id === id);
+        if (i >= 0) this.matches[i] = r.match;
+        return r.previous_status;
+      },
+
+      async triage(m, status) {
+        if (this.busy || m.status === status) return;
+        this.busy = true;
+        try {
+          const prev = await this.applyStatus(m.id, status);
+          this.undoStack.push({ id: m.id, from: prev, to: status, label: (m.author || m.platform) });
+          if (this.undoStack.length > 100) this.undoStack.shift();
+          this.redoStack = [];
+          this.toast(`Marked ${status}`, 'ok');
+          this.refreshSoon();
+        } catch (e) { this.toast(e.message, 'err'); }
+        finally { this.busy = false; }
+      },
+
+      async undo() {
+        const a = this.undoStack.pop(); if (!a || this.busy) return;
+        this.busy = true;
+        try { await this.applyStatus(a.id, a.from); this.redoStack.push(a); this.toast(`Undid: ${a.to} → ${a.from}`, 'info'); this.refreshSoon(); }
+        catch (e) { this.undoStack.push(a); this.toast(e.message, 'err'); }
+        finally { this.busy = false; }
+      },
+
+      async redo() {
+        const a = this.redoStack.pop(); if (!a || this.busy) return;
+        this.busy = true;
+        try { await this.applyStatus(a.id, a.to); this.undoStack.push(a); this.toast(`Redid: ${a.from} → ${a.to}`, 'info'); this.refreshSoon(); }
+        catch (e) { this.redoStack.push(a); this.toast(e.message, 'err'); }
+        finally { this.busy = false; }
+      },
+
+      refreshSoon() { clearTimeout(this._rt); this._rt = setTimeout(() => this.loadMatches(), 700); },
+
+      visibleUnderFilter(m) { return this.filters.status === 'all' || m.status === this.filters.status; },
+
+      confClass(c) { return c >= 75 ? 'bg-spot text-black' : c >= 55 ? 'bg-amber-400 text-black' : 'bg-zinc-600 text-white'; },
+      dirLabel(d) { return { mutual: '⇄ Mutual', matches_my_twin: '→ Describes my twin', matches_me: '← Describes me' }[d] || d; },
+      dirClass(d) { return { mutual: 'bg-fuchsia-500/20 text-fuchsia-300 ring-fuchsia-500/40', matches_my_twin: 'bg-sky-500/15 text-sky-300 ring-sky-500/40', matches_me: 'bg-violet-500/15 text-violet-300 ring-violet-500/40' }[d] || ''; },
+      platClass(p) { return { reddit: 'bg-orange-500/15 text-orange-300 ring-orange-500/40', bluesky: 'bg-blue-500/15 text-blue-300 ring-blue-500/40', web: 'bg-zinc-500/20 text-zinc-300 ring-zinc-500/40' }[p] || ''; },
+      platIcon(p) { return { reddit: '👽 Reddit', bluesky: '🦋 Bluesky', web: '🌐 Web' }[p] || p; },
+      statusClass(s) { return { pending: 'text-zinc-400', starred: 'text-yellow-300', contacted: 'text-emerald-300', dismissed: 'text-red-300' }[s]; },
+
+      ago(iso) {
+        if (!iso) return '—';
+        const s = (Date.now() - new Date(iso).getTime()) / 1000;
+        if (s < 0) { const f = -s; return f < 60 ? `in ${Math.round(f)}s` : f < 3600 ? `in ${Math.round(f / 60)}m` : `in ${Math.round(f / 3600)}h`; }
+        if (s < 60) return `${Math.round(s)}s ago`;
+        if (s < 3600) return `${Math.round(s / 60)}m ago`;
+        if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+        return `${Math.round(s / 86400)}d ago`;
+      },
+      fmt(iso) { return iso ? new Date(iso).toLocaleString() : '—'; },
+
+      // ---------------- profiles ----------------
+      async loadProfiles() {
+        try { this.profiles = await api('/api/profiles'); } catch (e) { this.toast(e.message, 'err'); }
+      },
+      newProfile() { this.form = emptyProfile(); this.editing = true; },
+      editProfile(p) {
+        this.form = JSON.parse(JSON.stringify({ ...p, my_info: { ...emptyInfo(), ...p.my_info }, twin_info: { ...emptyInfo(), ...p.twin_info } }));
+        this.editing = true;
+      },
+      cancelEdit() { this.form = emptyProfile(); this.editing = false; },
+      cleanInfo(info) {
+        const out = {};
+        for (const [k, v] of Object.entries(info)) {
+          if (v === '' || v === null || v === undefined) continue;
+          out[k] = k === 'age' ? Number(v) : String(v).trim();
+        }
+        return out;
+      },
+      /* v2 hook: a screenshot auto-fill button only needs to call applyAutofill('my_info'|'twin_info', extracted) */
+      applyAutofill(side, info) {
+        for (const f of this.fields) if (info[f.key] != null && info[f.key] !== '') this.form[side][f.key] = info[f.key];
+      },
+      async saveProfile() {
+        if (!this.form.name.trim()) { this.toast('Profile name is required', 'err'); return; }
+        this.saving = true;
+        const body = { name: this.form.name, alert_email: this.form.alert_email || '', alert_threshold: Number(this.form.alert_threshold),
+          gallery_threshold: Number(this.form.gallery_threshold), is_active: !!this.form.is_active,
+          my_info: this.cleanInfo(this.form.my_info), twin_info: this.cleanInfo(this.form.twin_info) };
+        try {
+          if (this.form.id) await api(`/api/profiles/${this.form.id}`, { method: 'PUT', body });
+          else await api('/api/profiles', { method: 'POST', body });
+          this.toast('Profile saved; re-scoring past posts in the background', 'ok');
+          this.cancelEdit();
+          await this.loadProfiles();
+          setTimeout(() => this.loadMatches(), 1500);
+        } catch (e) { this.toast(e.message, 'err'); }
+        finally { this.saving = false; }
+      },
+      async deleteProfile(p) {
+        if (!confirm(`Delete profile "${p.name}" and all of its matches?`)) return;
+        try { await api(`/api/profiles/${p.id}`, { method: 'DELETE' }); this.toast('Profile deleted', 'ok'); await this.loadProfiles(); this.loadMatches(); if (this.form.id === p.id) this.cancelEdit(); }
+        catch (e) { this.toast(e.message, 'err'); }
+      },
+      infoSummary(info) {
+        const parts = this.fields.filter(f => f.key !== 'extra_notes' && info && info[f.key]).map(f => info[f.key]);
+        return parts.length ? parts.join(' · ') : 'nothing filled in yet';
+      },
+
+      // ---------------- sources / status ----------------
+      async loadStatus() { try { this.status = await api('/api/status'); } catch (_) {} },
+      async loadSources() { try { this.sources = await api('/api/sources'); } catch (e) { this.toast(e.message, 'err'); } },
+      async loadLogs() { try { this.logs = await api('/api/logs?limit=200'); } catch (_) {} },
+      sourcesOf(kind) { return this.sources.filter(s => s.kind === kind); },
+      async addSource(kind) {
+        const value = (this.newSource[kind] || '').trim(); if (!value) return;
+        try { await api('/api/sources', { method: 'POST', body: { kind, value } }); this.newSource[kind] = ''; this.loadSources(); }
+        catch (e) { this.toast(e.message, 'err'); }
+      },
+      async toggleSource(s) {
+        try { await api(`/api/sources/${s.id}`, { method: 'PATCH', body: { enabled: !s.enabled } }); s.enabled = !s.enabled; }
+        catch (e) { this.toast(e.message, 'err'); }
+      },
+      async removeSource(s) {
+        if (!confirm(`Remove "${s.value}"?`)) return;
+        try { await api(`/api/sources/${s.id}`, { method: 'DELETE' }); this.loadSources(); } catch (e) { this.toast(e.message, 'err'); }
+      },
+      async scanNow() {
+        try {
+          const r = await api('/api/scan', { method: 'POST' });
+          this.toast(r.message, r.started ? 'ok' : 'info');
+          this.wasRunning = true;
+          setTimeout(() => { this.loadStatus(); this.loadLogs(); }, 800);
+        } catch (e) { this.toast(e.message, 'err'); }
+      },
+      async sendTest() {
+        if (!this.testEmail.trim()) return;
+        this.sendingTest = true;
+        try { await api('/api/test-email', { method: 'POST', body: { to: this.testEmail } }); this.toast('Test email sent ✔', 'ok'); }
+        catch (e) { this.toast(e.message, 'err'); }
+        finally { this.sendingTest = false; this.loadLogs(); }
+      },
+      logClass(l) { return { error: 'text-red-400', warn: 'text-amber-300', match: 'text-spot', info: 'text-zinc-300' }[l] || 'text-zinc-300'; },
+    };
+  }
+  </script>
+  {% endraw %}
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.8/dist/cdn.min.js"></script>
+</head>
+{% raw %}
+<body class="bg-ink-900 text-zinc-100 min-h-screen" x-data="app()" x-cloak>
+
+  <!-- ===================== header ===================== -->
+  <header class="sticky top-0 z-30 bg-ink-900/90 backdrop-blur border-b border-ink-500">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center gap-3">
+      <div class="flex items-center gap-2 mr-auto">
+        <div class="w-9 h-9 rounded-full bg-spot grid place-items-center text-black text-lg">🎧</div>
+        <div>
+          <h1 class="font-bold leading-tight">Audio Twin Finder</h1>
+          <p class="text-xs text-zinc-400 leading-tight">Spotify Wrapped 2026</p>
+        </div>
+      </div>
+      <nav class="flex gap-1 bg-ink-700 rounded-full p-1 text-sm">
+        <template x-for="t in [['matches','Matches'],['profiles','Profiles'],['sources','Sources & Status']]" :key="t[0]">
+          <button @click="tab = t[0]" class="px-4 py-1.5 rounded-full transition"
+                  :class="tab === t[0] ? 'bg-spot text-black font-semibold' : 'text-zinc-300 hover:text-white'" x-text="t[1]"></button>
+        </template>
+      </nav>
+      <div class="flex items-center gap-2 text-xs text-zinc-400">
+        <span class="inline-flex items-center gap-1.5">
+          <span class="w-2 h-2 rounded-full" :class="status.scan && status.scan.running ? 'bg-spot animate-pulse' : 'bg-zinc-500'"></span>
+          <span x-text="status.scan && status.scan.running ? status.scan.phase : ('Next scan ' + ago(status.next_scan_at))"></span>
+        </span>
+      </div>
+    </div>
+    <div class="max-w-7xl mx-auto px-4 pb-2 space-y-1" x-show="status.gemini_configured === false || status.smtp_configured === false">
+      <p x-show="status.gemini_configured === false" class="text-xs bg-red-500/10 text-red-300 border border-red-500/30 rounded px-3 py-1.5">
+        ⚠ <b>GEMINI_API_KEY</b> is not set in <code>.env</code>, so scanning is paused. See README → "Get a free Gemini API key".</p>
+      <p x-show="status.smtp_configured === false" class="text-xs bg-amber-500/10 text-amber-300 border border-amber-500/30 rounded px-3 py-1.5">
+        ✉ Gmail SMTP is not configured (<b>SMTP_USER</b> / <b>SMTP_APP_PASSWORD</b>), so email alerts are disabled.</p>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 py-6">
+
+    <!-- ===================== MATCHES ===================== -->
+    <section x-show="tab === 'matches'">
+      <div class="bg-ink-800 border border-ink-500 rounded-2xl p-4 mb-5">
+        <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-7 gap-3 items-end text-sm">
+          <label class="block">
+            <span class="text-xs text-zinc-400">Profile</span>
+            <select x-model="filters.profile_id" class="mt-1 w-full bg-ink-700 border border-ink-500 rounded-lg px-2 py-1.5">
+              <option value="">All profiles</option>
+              <template x-for="p in profiles" :key="p.id"><option :value="p.id" x-text="p.name"></option></template>
+            </select>
+          </label>
+          <label class="block">
+            <span class="text-xs text-zinc-400">Status</span>
+            <select x-model="filters.status" class="mt-1 w-full bg-ink-700 border border-ink-500 rounded-lg px-2 py-1.5">
+              <option value="pending">Pending</option><option value="starred">Starred</option>
+              <option value="contacted">Contacted</option><option value="dismissed">Dismissed</option><option value="all">All</option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="text-xs text-zinc-400">Platform</span>
+            <select x-model="filters.platform" class="mt-1 w-full bg-ink-700 border border-ink-500 rounded-lg px-2 py-1.5">
+              <option value="all">All</option><option value="reddit">Reddit</option><option value="bluesky">Bluesky</option><option value="web">Web</option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="text-xs text-zinc-400">Direction</span>
+            <select x-model="filters.direction" class="mt-1 w-full bg-ink-700 border border-ink-500 rounded-lg px-2 py-1.5">
+              <option value="all">All</option><option value="mutual">Mutual</option>
+              <option value="matches_my_twin">Describes My Twin</option><option value="matches_me">Describes Me</option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="text-xs text-zinc-400">Min confidence: <b class="text-zinc-100" x-text="filters.min_confidence + '%'"></b></span>
+            <input type="range" min="0" max="100" step="5" x-model.number.debounce.250ms="filters.min_confidence" class="mt-2 w-full">
+          </label>
+          <label class="block">
+            <span class="text-xs text-zinc-400">Sort by</span>
+            <select x-model="filters.sort" class="mt-1 w-full bg-ink-700 border border-ink-500 rounded-lg px-2 py-1.5">
+              <option value="confidence">Confidence High→Low</option><option value="newest">Newest First</option>
+            </select>
+          </label>
+          <div class="flex gap-2 col-span-2 md:col-span-1">
+            <button @click="undo()" :disabled="!undoStack.length || busy" title="Undo (Ctrl+Z)"
+                    class="flex-1 px-3 py-1.5 rounded-lg bg-ink-600 hover:bg-ink-500 disabled:opacity-40 disabled:cursor-not-allowed">
+              ↶ Undo <span class="text-xs text-zinc-400" x-text="undoStack.length || ''"></span></button>
+            <button @click="redo()" :disabled="!redoStack.length || busy" title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
+                    class="flex-1 px-3 py-1.5 rounded-lg bg-ink-600 hover:bg-ink-500 disabled:opacity-40 disabled:cursor-not-allowed">
+              ↷ Redo <span class="text-xs text-zinc-400" x-text="redoStack.length || ''"></span></button>
+          </div>
+        </div>
+        <div class="flex flex-wrap gap-2 mt-3 text-xs text-zinc-400">
+          <span>Pending <b class="text-zinc-200" x-text="counts.pending || 0"></b></span>·
+          <span>Starred <b class="text-yellow-300" x-text="counts.starred || 0"></b></span>·
+          <span>Contacted <b class="text-emerald-300" x-text="counts.contacted || 0"></b></span>·
+          <span>Dismissed <b class="text-red-300" x-text="counts.dismissed || 0"></b></span>
+          <span class="ml-auto" x-show="loadingMatches">Loading…</span>
+          <span class="ml-auto" x-show="!loadingMatches" x-text="matches.length + ' shown'"></span>
+        </div>
+      </div>
+
+      <div x-show="!matches.length && !loadingMatches" class="text-center py-20 text-zinc-400">
+        <div class="text-5xl mb-3">🔍</div>
+        <p class="text-lg text-zinc-200">No matches here yet</p>
+        <p class="text-sm mt-1">The scanner runs every <span x-text="status.scan_interval_minutes"></span> minutes. Make sure a profile is active with some twin info filled in, or hit
+          <button class="text-spot underline" @click="tab='sources'">Scan Now</button>.</p>
+      </div>
+
+      <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+        <template x-for="m in matches" :key="m.id">
+          <article :id="'match-' + m.id"
+                   class="bg-ink-800 border rounded-2xl overflow-hidden flex flex-col transition"
+                   :class="[highlight === m.id ? 'border-spot ring-2 ring-spot/60' : 'border-ink-500',
+                            !visibleUnderFilter(m) ? 'opacity-40' : '', m.status === 'starred' ? 'shadow-[0_0_0_1px_rgba(250,204,21,.35)]' : '']">
+            <!-- badges -->
+            <div class="flex flex-wrap items-center gap-1.5 px-4 pt-3 text-[11px] font-medium">
+              <span class="px-2 py-0.5 rounded-full ring-1" :class="platClass(m.platform)" x-text="platIcon(m.platform)"></span>
+              <span class="px-2 py-0.5 rounded-full ring-1" :class="dirClass(m.direction)" x-text="dirLabel(m.direction)"></span>
+              <span class="ml-auto px-2.5 py-0.5 rounded-full font-bold text-xs" :class="confClass(m.confidence)" x-text="m.confidence + '%'"></span>
+            </div>
+            <!-- image -->
+            <template x-if="m.image_url">
+              <button class="mt-3 mx-4 rounded-xl overflow-hidden bg-ink-700 h-48 group relative" @click="lightbox = m.image_url">
+                <img :src="m.image_url" referrerpolicy="no-referrer" loading="lazy" alt="post screenshot"
+                     class="w-full h-full object-cover group-hover:scale-105 transition" @error="$el.parentElement.style.display='none'">
+                <span class="absolute bottom-2 right-2 text-[10px] bg-black/70 px-2 py-0.5 rounded-full">🔍 enlarge</span>
+              </button>
+            </template>
+            <!-- body -->
+            <div class="px-4 py-3 flex-1 flex flex-col gap-2">
+              <div class="text-xs text-zinc-400 flex flex-wrap gap-x-2">
+                <span class="text-zinc-200 font-medium" x-text="m.profile_name"></span>·
+                <span x-text="m.author || 'unknown'"></span>·
+                <span x-text="ago(m.posted_at || m.created_at)" :title="fmt(m.posted_at || m.created_at)"></span>·
+                <span class="capitalize" :class="statusClass(m.status)" x-text="m.status"></span>
+                <span x-show="m.emailed" title="Email alert sent">✉</span>
+              </div>
+              <h3 class="font-semibold leading-snug line-clamp-2" x-show="m.title" x-text="m.title"></h3>
+              <p class="text-sm text-spot/90 italic" x-show="m.ai_summary" x-text="'🤖 ' + m.ai_summary"></p>
+              <p class="text-sm text-zinc-400 whitespace-pre-line" :class="expanded[m.id] ? '' : 'line-clamp-3'" x-show="m.snippet" x-text="m.snippet"></p>
+              <button x-show="m.snippet && m.snippet.length > 160" class="text-xs text-zinc-500 hover:text-zinc-300 self-start"
+                      @click="expanded[m.id] = !expanded[m.id]" x-text="expanded[m.id] ? 'show less' : 'show more'"></button>
+              <!-- pills -->
+              <div class="flex flex-wrap gap-1.5 mt-1">
+                <template x-for="p in (m.breakdown.matched || [])" :key="'g' + p.side + p.field">
+                  <span class="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40"
+                        :title="`${p.side === 'me' ? 'Your info' : 'Your twin'}: ${p.expected} · post: ${p.found} (${Math.round(p.score*100)}%)`"
+                        x-text="'✓ ' + p.label + ': ' + p.found"></span>
+                </template>
+                <template x-for="p in (m.breakdown.mismatched || [])" :key="'r' + p.side + p.field">
+                  <span class="text-[11px] px-2 py-0.5 rounded-full bg-red-500/15 text-red-300 ring-1 ring-red-500/40"
+                        :title="`${p.side === 'me' ? 'Your info' : 'Your twin'}: ${p.expected} · post: ${p.found}${p.contradiction ? ' (contradiction)' : ''}`"
+                        x-text="(p.contradiction ? '✗ ' : '≠ ') + p.label + ': ' + p.found"></span>
+                </template>
+              </div>
+              <div class="text-[11px] text-zinc-500" x-show="m.breakdown.direction_scores">
+                describes-my-twin <span x-text="(m.breakdown.direction_scores || {}).matches_my_twin + '%'"></span> ·
+                describes-me <span x-text="(m.breakdown.direction_scores || {}).matches_me + '%'"></span>
+              </div>
+            </div>
+            <!-- actions -->
+            <div class="px-4 pb-4 pt-1 flex flex-wrap gap-2 text-sm">
+              <a :href="m.url" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 rounded-full bg-spot text-black font-semibold hover:bg-spot-dark">Open post ↗</a>
+              <template x-if="m.status !== 'dismissed'">
+                <div class="flex gap-2 ml-auto">
+                  <button @click="triage(m, m.status === 'starred' ? 'pending' : 'starred')" :disabled="busy"
+                          class="px-3 py-1.5 rounded-full bg-ink-600 hover:bg-ink-500"
+                          :class="m.status === 'starred' ? 'text-yellow-300' : ''" x-text="m.status === 'starred' ? '★ Starred' : '☆ Star'"></button>
+                  <button @click="triage(m, m.status === 'contacted' ? 'pending' : 'contacted')" :disabled="busy"
+                          class="px-3 py-1.5 rounded-full bg-ink-600 hover:bg-ink-500"
+                          :class="m.status === 'contacted' ? 'text-emerald-300' : ''" x-text="m.status === 'contacted' ? '✔ Contacted' : '✉ Contacted'"></button>
+                  <button @click="triage(m, 'dismissed')" :disabled="busy" class="px-3 py-1.5 rounded-full bg-ink-600 hover:bg-red-500/30 text-red-300">✕ Dismiss</button>
+                </div>
+              </template>
+              <template x-if="m.status === 'dismissed'">
+                <button @click="triage(m, 'pending')" :disabled="busy" class="ml-auto px-3 py-1.5 rounded-full bg-ink-600 hover:bg-ink-500">↺ Restore</button>
+              </template>
+            </div>
+          </article>
+        </template>
+      </div>
+    </section>
+
+    <!-- ===================== PROFILES ===================== -->
+    <section x-show="tab === 'profiles'" class="grid lg:grid-cols-3 gap-6">
+      <div class="lg:col-span-1 space-y-3">
+        <div class="flex items-center justify-between">
+          <h2 class="text-lg font-semibold">Profiles</h2>
+          <button @click="newProfile()" class="px-3 py-1.5 rounded-full bg-spot text-black text-sm font-semibold">+ New profile</button>
+        </div>
+        <p x-show="!profiles.length" class="text-sm text-zinc-400">No profiles yet. Create one for yourself (and optionally friends).</p>
+        <template x-for="p in profiles" :key="p.id">
+          <div class="bg-ink-800 border rounded-xl p-4" :class="form.id === p.id ? 'border-spot' : 'border-ink-500'">
+            <div class="flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full" :class="p.is_active ? 'bg-spot' : 'bg-zinc-600'"></span>
+              <h3 class="font-semibold" x-text="p.name"></h3>
+              <span class="text-xs text-zinc-500" x-text="p.is_active ? 'active' : 'paused'"></span>
+              <div class="ml-auto flex gap-2 text-sm">
+                <button @click="editProfile(p)" class="text-zinc-300 hover:text-white">Edit</button>
+                <button @click="deleteProfile(p)" class="text-red-400 hover:text-red-300">Delete</button>
+              </div>
+            </div>
+            <p class="text-xs text-zinc-400 mt-2"><b class="text-zinc-300">Me:</b> <span x-text="infoSummary(p.my_info)"></span></p>
+            <p class="text-xs text-zinc-400 mt-1"><b class="text-zinc-300">Twin:</b> <span x-text="infoSummary(p.twin_info)"></span></p>
+            <p class="text-xs text-zinc-500 mt-2">Alert ≥ <span x-text="p.alert_threshold"></span>% → <span x-text="p.alert_email || 'no email'"></span> · Gallery ≥ <span x-text="p.gallery_threshold"></span>%</p>
+          </div>
+        </template>
+      </div>
+
+      <div class="lg:col-span-2">
+        <div x-show="!editing" class="h-full min-h-[300px] grid place-items-center border border-dashed border-ink-500 rounded-2xl text-zinc-400 text-sm p-8 text-center">
+          <div>
+            <p class="text-4xl mb-2">👯</p>
+            <p>Select a profile to edit, or create a new one.</p>
+            <p class="mt-2 text-xs text-zinc-500 max-w-md">“My Info” finds posts where someone describes <i>their</i> Audio Twin and it sounds like you.
+              “My Twin's Info” (from your Wrapped Audio Twin card) finds posts where someone shares stats that match your twin.</p>
+          </div>
+        </div>
+
+        <form x-show="editing" @submit.prevent="saveProfile()" class="bg-ink-800 border border-ink-500 rounded-2xl p-5 space-y-5">
+          <div class="flex items-center">
+            <h2 class="text-lg font-semibold" x-text="form.id ? 'Edit profile' : 'New profile'"></h2>
+            <label class="ml-auto inline-flex items-center gap-2 text-sm cursor-pointer">
+              <span x-text="form.is_active ? 'Active' : 'Paused'"></span>
+              <button type="button" @click="form.is_active = !form.is_active" class="w-11 h-6 rounded-full relative transition" :class="form.is_active ? 'bg-spot' : 'bg-ink-500'">
+                <span class="absolute top-0.5 w-5 h-5 bg-white rounded-full transition-all" :class="form.is_active ? 'left-[22px]' : 'left-0.5'"></span>
+              </button>
+            </label>
+          </div>
+
+          <div class="grid md:grid-cols-2 gap-4 text-sm">
+            <label class="block"><span class="text-xs text-zinc-400">Profile name *</span>
+              <input x-model="form.name" required maxlength="80" class="mt-1 w-full bg-ink-700 border border-ink-500 rounded-lg px-3 py-2" placeholder="e.g. Me"></label>
+            <label class="block"><span class="text-xs text-zinc-400">Alert email</span>
+              <input x-model="form.alert_email" type="email" class="mt-1 w-full bg-ink-700 border border-ink-500 rounded-lg px-3 py-2" placeholder="you@gmail.com"></label>
+            <label class="block"><span class="text-xs text-zinc-400">Email alert threshold: <b class="text-zinc-100" x-text="form.alert_threshold + '%'"></b></span>
+              <input type="range" min="0" max="100" x-model.number="form.alert_threshold" class="mt-2 w-full"></label>
+            <label class="block"><span class="text-xs text-zinc-400">Show in gallery at ≥ <b class="text-zinc-100" x-text="form.gallery_threshold + '%'"></b></span>
+              <input type="range" min="0" max="100" x-model.number="form.gallery_threshold" class="mt-2 w-full"></label>
+          </div>
+
+          <!-- side-by-side info panels (modular: each panel is driven by FIELDS + applyAutofill hook) -->
+          <div class="grid md:grid-cols-2 gap-4">
+            <template x-for="side in [['my_info','My Info','Your own stats (age, city, sign, when you joined…)'],['twin_info',&quot;My Twin's Info&quot;,'Clues from your Wrapped 2026 Audio Twin card']]" :key="side[0]">
+              <fieldset class="bg-ink-700/60 border border-ink-500 rounded-xl p-4 space-y-3">
+                <div class="flex items-start gap-2">
+                  <div>
+                    <legend class="font-semibold" x-text="side[1]"></legend>
+                    <p class="text-xs text-zinc-400" x-text="side[2]"></p>
+                  </div>
+                  <!-- v2: <button type="button" @click="uploadAutofill(side[0])">Upload screenshot to auto-fill</button> -->
+                </div>
+                <template x-for="f in fields" :key="side[0] + f.key">
+                  <label class="block">
+                    <span class="text-xs text-zinc-400" x-text="f.label"></span>
+                    <template x-if="f.key === 'age'">
+                      <input type="number" min="18" max="120" x-model="form[side[0]].age" class="mt-1 w-full bg-ink-800 border border-ink-500 rounded-lg px-3 py-1.5 text-sm" placeholder="18+">
+                    </template>
+                    <template x-if="f.key === 'star_sign'">
+                      <select x-model="form[side[0]].star_sign" class="mt-1 w-full bg-ink-800 border border-ink-500 rounded-lg px-3 py-1.5 text-sm">
+                        <option value="">—</option>
+                        <template x-for="s in signs" :key="s"><option :value="s" x-text="s" :selected="form[side[0]].star_sign === s"></option></template>
+                      </select>
+                    </template>
+                    <template x-if="f.key === 'listening_time'">
+                      <select x-model="form[side[0]].listening_time" class="mt-1 w-full bg-ink-800 border border-ink-500 rounded-lg px-3 py-1.5 text-sm">
+                        <option value="">—</option>
+                        <template x-for="t in times" :key="t"><option :value="t" x-text="t" :selected="form[side[0]].listening_time === t"></option></template>
+                      </select>
+                    </template>
+                    <template x-if="f.key === 'extra_notes'">
+                      <textarea x-model="form[side[0]].extra_notes" rows="2" class="mt-1 w-full bg-ink-800 border border-ink-500 rounded-lg px-3 py-1.5 text-sm" placeholder="Anything else distinctive"></textarea>
+                    </template>
+                    <template x-if="!['age','star_sign','listening_time','extra_notes'].includes(f.key)">
+                      <input type="text" x-model="form[side[0]][f.key]" class="mt-1 w-full bg-ink-800 border border-ink-500 rounded-lg px-3 py-1.5 text-sm"
+                             :placeholder="{city:'e.g. Austin', country:'e.g. United States', spotify_join_date:'e.g. March 2014 or 2014', top_genre:'e.g. indie pop', top_artists:'comma-separated', sample_top_track:'Song - Artist'}[f.key] || ''">
+                    </template>
+                  </label>
+                </template>
+              </fieldset>
+            </template>
+          </div>
+
+          <div class="flex gap-2 justify-end">
+            <button type="button" @click="cancelEdit()" class="px-4 py-2 rounded-full bg-ink-600 hover:bg-ink-500 text-sm">Cancel</button>
+            <button type="submit" :disabled="saving" class="px-5 py-2 rounded-full bg-spot text-black font-semibold text-sm disabled:opacity-50" x-text="saving ? 'Saving…' : 'Save profile'"></button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- ===================== SOURCES & STATUS ===================== -->
+    <section x-show="tab === 'sources'" class="space-y-6">
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div class="bg-ink-800 border border-ink-500 rounded-2xl p-4">
+          <p class="text-xs text-zinc-400">Posts scanned</p><p class="text-3xl font-bold mt-1" x-text="(status.posts_scanned || 0).toLocaleString()"></p>
+        </div>
+        <div class="bg-ink-800 border border-ink-500 rounded-2xl p-4">
+          <p class="text-xs text-zinc-400">Images analyzed</p><p class="text-3xl font-bold mt-1" x-text="(status.images_analyzed || 0).toLocaleString()"></p>
+        </div>
+        <div class="bg-ink-800 border border-ink-500 rounded-2xl p-4">
+          <p class="text-xs text-zinc-400">Gemini API calls</p><p class="text-3xl font-bold mt-1" x-text="(status.gemini_calls || 0).toLocaleString()"></p>
+          <p class="text-xs text-zinc-500 mt-1">today <span x-text="status.gemini_calls_today || 0"></span> / <span x-text="status.gemini_daily_limit"></span></p>
+        </div>
+        <div class="bg-ink-800 border border-ink-500 rounded-2xl p-4">
+          <p class="text-xs text-zinc-400">Last scan / Next scan</p>
+          <p class="text-lg font-semibold mt-1" x-text="ago(status.last_scan_at)" :title="fmt(status.last_scan_at)"></p>
+          <p class="text-xs text-zinc-500" x-text="'next ' + ago(status.next_scan_at)" :title="fmt(status.next_scan_at)"></p>
+        </div>
+      </div>
+
+      <div class="grid md:grid-cols-2 gap-4">
+        <div class="bg-ink-800 border border-ink-500 rounded-2xl p-5 flex flex-col gap-3">
+          <h3 class="font-semibold">Scanner</h3>
+          <p class="text-sm text-zinc-400">Runs automatically every <b x-text="status.scan_interval_minutes"></b> min (web search at most hourly). A manual scan also runs the web search.</p>
+          <div class="flex items-center gap-3">
+            <button @click="scanNow()" :disabled="status.scan && status.scan.running"
+                    class="px-5 py-2 rounded-full bg-spot text-black font-semibold disabled:opacity-50"
+                    x-text="status.scan && status.scan.running ? 'Scanning…' : '⟳ Scan Now'"></button>
+            <span class="text-xs text-zinc-400" x-show="status.scan && status.scan.running" x-text="status.scan && status.scan.phase"></span>
+          </div>
+        </div>
+        <form @submit.prevent="sendTest()" class="bg-ink-800 border border-ink-500 rounded-2xl p-5 flex flex-col gap-3">
+          <h3 class="font-semibold">Send test email</h3>
+          <p class="text-sm text-zinc-400">Checks your Gmail SMTP settings
+            <span x-show="status.smtp_user">(sending from <b x-text="status.smtp_user"></b>)</span>.</p>
+          <div class="flex gap-2">
+            <input x-model="testEmail" type="email" required placeholder="recipient@example.com" class="flex-1 bg-ink-700 border border-ink-500 rounded-lg px-3 py-2 text-sm">
+            <button :disabled="sendingTest" class="px-4 py-2 rounded-full bg-ink-600 hover:bg-ink-500 text-sm disabled:opacity-50" x-text="sendingTest ? 'Sending…' : 'Send'"></button>
+          </div>
+        </form>
+      </div>
+
+      <div class="grid lg:grid-cols-3 gap-4">
+        <template x-for="k in [['subreddit','Subreddits','e.g. MyAudioTwins','r/'],['bluesky','Bluesky queries','e.g. &quot;audio twin&quot;',''],['web','Web search queries','e.g. site:x.com &quot;audio twin&quot;','']]" :key="k[0]">
+          <div class="bg-ink-800 border border-ink-500 rounded-2xl p-4">
+            <h3 class="font-semibold mb-3" x-text="k[1]"></h3>
+            <form @submit.prevent="addSource(k[0])" class="flex gap-2 mb-3">
+              <input x-model="newSource[k[0]]" :placeholder="k[2]" class="flex-1 min-w-0 bg-ink-700 border border-ink-500 rounded-lg px-3 py-1.5 text-sm">
+              <button class="px-3 py-1.5 rounded-lg bg-spot text-black text-sm font-semibold">Add</button>
+            </form>
+            <ul class="space-y-1 max-h-72 overflow-auto scrollbar-thin pr-1">
+              <template x-for="s in sourcesOf(k[0])" :key="s.id">
+                <li class="flex items-center gap-2 text-sm py-1">
+                  <button type="button" @click="toggleSource(s)" class="w-9 h-5 shrink-0 rounded-full relative transition" :class="s.enabled ? 'bg-spot' : 'bg-ink-500'" :title="s.enabled ? 'Enabled' : 'Disabled'">
+                    <span class="absolute top-0.5 w-4 h-4 bg-white rounded-full transition-all" :class="s.enabled ? 'left-[18px]' : 'left-0.5'"></span>
+                  </button>
+                  <span class="truncate flex-1" :class="s.enabled ? '' : 'text-zinc-500 line-through'" x-text="k[3] + s.value" :title="s.value"></span>
+                  <button @click="removeSource(s)" class="text-zinc-500 hover:text-red-400" title="Remove">✕</button>
+                </li>
+              </template>
+            </ul>
+          </div>
+        </template>
+      </div>
+
+      <div class="bg-ink-800 border border-ink-500 rounded-2xl p-4">
+        <div class="flex items-center mb-3">
+          <h3 class="font-semibold">Activity log</h3>
+          <label class="ml-auto text-xs text-zinc-400 inline-flex items-center gap-2"><input type="checkbox" x-model="liveLogs" class="accent-spot"> Live refresh</label>
+          <button @click="loadLogs()" class="ml-3 text-xs px-3 py-1 rounded-full bg-ink-600 hover:bg-ink-500">Refresh</button>
+        </div>
+        <div class="font-mono text-xs space-y-1 max-h-[420px] overflow-auto scrollbar-thin">
+          <p x-show="!logs.length" class="text-zinc-500">No activity yet.</p>
+          <template x-for="l in logs" :key="l.id">
+            <div class="flex gap-3">
+              <span class="text-zinc-500 shrink-0" x-text="new Date(l.ts).toLocaleTimeString()" :title="fmt(l.ts)"></span>
+              <span class="uppercase w-12 shrink-0" :class="logClass(l.level)" x-text="l.level"></span>
+              <span class="break-all" :class="logClass(l.level)" x-text="l.message"></span>
+            </div>
+          </template>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- lightbox -->
+  <div x-show="lightbox" x-transition.opacity @click="lightbox = null" class="fixed inset-0 z-50 bg-black/90 grid place-items-center p-4 cursor-zoom-out">
+    <img :src="lightbox" referrerpolicy="no-referrer" class="max-h-[92vh] max-w-[95vw] rounded-lg shadow-2xl" @click.stop>
+    <button class="absolute top-4 right-5 text-3xl text-zinc-300 hover:text-white" @click="lightbox = null">×</button>
+  </div>
+
+  <!-- toasts -->
+  <div class="fixed bottom-4 right-4 z-50 space-y-2">
+    <template x-for="t in toasts" :key="t.id">
+      <div x-transition class="px-4 py-2 rounded-lg shadow-lg text-sm max-w-sm"
+           :class="{ ok: 'bg-spot text-black', err: 'bg-red-600 text-white', info: 'bg-ink-600 text-zinc-100' }[t.kind]" x-text="t.msg"></div>
+    </template>
+  </div>
+</body>
+{% endraw %}
+</html>
